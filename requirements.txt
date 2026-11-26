@@ -1,0 +1,7 @@
+streamlit>=1.57
+numpy
+pandas
+scipy
+torch
+plotly
+yfinance
