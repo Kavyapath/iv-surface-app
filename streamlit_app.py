@@ -66,6 +66,34 @@ def surface_figure(strikes: np.ndarray, maturities: np.ndarray, iv_pct: np.ndarr
     return fig
 
 
+_HOVERTEMPLATE = "Strike %{x:.2f}<br>Maturity %{y:.0f}d<br>IV %{z:.1f}%<extra>%{text}</extra>"
+_HIGH_IV_QUANTILE = 0.85  # top ~15% of a point set's IV gets an on-chart label, not just a hover
+
+
+def _add_point_trace(fig: go.Figure, points: pd.DataFrame, color: str, name: str) -> None:
+    """Adds one real-quote scatter trace to `fig`, with a hover label on
+    every point and a permanent on-chart text label on the highest-IV
+    points in `points` (>= the `_HIGH_IV_QUANTILE` quantile of its own IV
+    column) - e.g. the steep-skew wing of a smile - so those stand out
+    without having to hover each point to find them."""
+    iv_pct = points["iv"] * 100
+    fig.add_trace(go.Scatter3d(
+        x=points["strike"], y=points["maturity_days"], z=iv_pct,
+        mode="markers", marker=dict(size=4, color=color), name=name,
+        text=[name] * len(points), hovertemplate=_HOVERTEMPLATE,
+    ))
+    if len(points) >= 4:
+        threshold = iv_pct.quantile(_HIGH_IV_QUANTILE)
+        high = points[iv_pct >= threshold]
+        if len(high):
+            fig.add_trace(go.Scatter3d(
+                x=high["strike"], y=high["maturity_days"], z=high["iv"] * 100 + 1.5,
+                mode="text", text=[f"{v:.0f}%" for v in high["iv"] * 100],
+                textfont=dict(size=11, color=color), showlegend=False,
+                hoverinfo="skip",
+            ))
+
+
 def surface_figure_points(strikes: np.ndarray, maturities: np.ndarray, iv_pct: np.ndarray, title: str,
                            train_points: pd.DataFrame | None = None,
                            test_points: pd.DataFrame | None = None) -> go.Figure:
@@ -73,21 +101,17 @@ def surface_figure_points(strikes: np.ndarray, maturities: np.ndarray, iv_pct: n
     colors: the contracts a fit was calibrated on (`train_points`, blue)
     versus the real, held-out contracts it is graded against (`test_points`,
     orange) - so it is visually clear which points the surface was allowed
-    to see during fitting."""
+    to see during fitting. Each set's highest-IV points (the steep end of
+    the skew) also get a permanent "xx%" text label floating just above the
+    marker, not just a hover tooltip - see `_add_point_trace`."""
     fig = go.Figure(data=[go.Surface(
         x=strikes, y=maturities, z=iv_pct, colorscale="Viridis", opacity=0.85,
         colorbar=dict(title="IV (%)"),
     )])
     if train_points is not None and len(train_points):
-        fig.add_trace(go.Scatter3d(
-            x=train_points["strike"], y=train_points["maturity_days"], z=train_points["iv"] * 100,
-            mode="markers", marker=dict(size=4, color="#2563EB"), name="train (calibrated on)",
-        ))
+        _add_point_trace(fig, train_points, "#2563EB", "train (calibrated on)")
     if test_points is not None and len(test_points):
-        fig.add_trace(go.Scatter3d(
-            x=test_points["strike"], y=test_points["maturity_days"], z=test_points["iv"] * 100,
-            mode="markers", marker=dict(size=4, color="#F97316"), name="test (held out)",
-        ))
+        _add_point_trace(fig, test_points, "#F97316", "test (held out)")
     fig.update_layout(
         title=title, height=480, margin=dict(l=0, r=0, t=40, b=0),
         scene=dict(xaxis_title="strike", yaxis_title="maturity (days)", zaxis_title="IV (%)"),
@@ -319,26 +343,47 @@ else:  # mode == "Horizon calibration test"
             submitted = st.form_submit_button("Run horizon test", width="stretch")
 
         if submitted:
-            with st.spinner(f"Fetching {ticker}'s live chain out to {x_days + test_window_days} days..."):
-                try:
-                    spot, points_df = fetch_chain_window(
-                        ticker, max_days=x_days + test_window_days, n_strikes_per_expiry=n_strikes,
-                        moneyness_band_pct=float(moneyness_band),
-                    )
-                except Exception as e:
-                    st.error(f"Could not fetch a usable chain for {ticker!r}: {e}")
-                    st.stop()
+            # Real listed expirations have gaps (e.g. SPY may jump from 34 days straight to 48,
+            # skipping the nominal x_days..x_days+test_window_days window entirely) - that gap, not
+            # a fetch bug, is why "no contracts expire in this window" kept showing up. Rather than
+            # just erroring, widen the fetch past the nominal end as far as it takes to reach the
+            # next real expiration actually listed beyond x_days, and use THAT as the test window.
+            max_days = x_days + test_window_days
+            widened_cap = max(x_days + test_window_days, 760)  # 760d comfortably covers real LEAPS
+            spot, points_df, train_points, test_points = None, None, None, None
+            while True:
+                with st.spinner(f"Fetching {ticker}'s live chain out to {max_days} days..."):
+                    try:
+                        spot, points_df = fetch_chain_window(
+                            ticker, max_days=max_days, n_strikes_per_expiry=n_strikes,
+                            moneyness_band_pct=float(moneyness_band),
+                        )
+                    except Exception as e:
+                        st.error(f"Could not fetch a usable chain for {ticker!r}: {e}")
+                        st.stop()
 
-            train_points, test_points = split_by_horizon(points_df, x_days, test_window_days)
+                train_points, test_points = split_by_horizon(points_df, x_days, max_days - x_days)
+                if not test_points.empty or max_days >= widened_cap:
+                    break
+                max_days = min(int(max_days * 1.5) + 5, widened_cap)
+
+            effective_test_window_days = max_days - x_days
             if train_points.empty:
                 st.error(f"No real contracts expire within {x_days} days for {ticker!r} - raise X.")
                 st.stop()
             if test_points.empty:
                 st.warning(
-                    f"No real contracts expire between {x_days} and {x_days + test_window_days} days "
-                    f"for {ticker!r} - there's nothing to grade the fit against. Try a different X "
-                    f"or a wider test window."
+                    f"No real contracts expire between {x_days} and {max_days} days for {ticker!r} "
+                    f"(checked out to {widened_cap}d) - there's nothing to grade the fit against. "
+                    f"Try a different X."
                 )
+            elif effective_test_window_days != test_window_days:
+                st.info(
+                    f"Nothing was listed in the requested {x_days}-{x_days + test_window_days}d test "
+                    f"window, so it was widened to the next real expiration(s) actually on the chain: "
+                    f"{x_days}-{max_days}d.", icon=":material/info:",
+                )
+            test_window_days = effective_test_window_days
 
             if model_key == "bs":
                 fit_kwargs: dict = {}
@@ -347,7 +392,12 @@ else:  # mode == "Horizon calibration test"
             else:
                 fit_kwargs = dict(n_starts=mk_n_starts, n_factors=4, n_paths=mk_n_paths,
                                    steps_per_year=mk_steps, max_nfev=mk_max_nfev, seed=0)
-            predict_kwargs = {k: v for k, v in fit_kwargs.items() if k not in ("n_starts", "max_nfev")}
+            # "seed" is deliberately dropped here for the markovian model: predict_direct's
+            # markovian branch defaults to whichever restart's seed actually won the fit
+            # (fit_result.seed) when no seed is given, and forwarding the base seed=0 used to
+            # override that with an unrelated Monte Carlo draw, making even the in-sample RMSE
+            # noisy from run to run.
+            predict_kwargs = {k: v for k, v in fit_kwargs.items() if k not in ("n_starts", "max_nfev", "seed")}
 
             with st.spinner(f"Fitting {HORIZON_LABELS[model_key]}..."):
                 with warnings.catch_warnings(record=True) as caught:

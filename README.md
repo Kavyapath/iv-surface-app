@@ -31,5 +31,7 @@ streamlit run streamlit_app.py
    path to `streamlit_app.py`.
 4. Deploy. Streamlit Cloud installs `requirements.txt` automatically.
 
-No secrets or API keys are needed - the live option-chain data comes from
-the public `yfinance` API.
+Live option-chain data comes from Alpaca's market-data API. Set
+`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY` in the environment (paper-
+account keys are fine, this only reads data); if unset, it falls back to
+the keys in `../hmm_neural_network_strategy/.streamlit/secrets.toml`.

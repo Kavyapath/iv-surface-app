@@ -4,4 +4,3 @@ pandas
 scipy
 torch
 plotly
-yfinance

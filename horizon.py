@@ -28,13 +28,12 @@ function directly against the raw (strike, maturity, market_iv) points:
     Carlo pricer - see `fit_markovian_direct` for how simulation noise in
     its finite-difference Jacobian is controlled.
 """
-import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 
+import alpaca_data
 from ivcore.grid import HESTON_BOUNDS
 from ivcore.implied_vol import implied_vol
 from ivcore.markovian_heston import MarkovianHestonPricer
@@ -57,15 +56,14 @@ def default_moneyness_grid(moneyness_band_pct: float = 10.0, n_strikes: int = 11
 
 
 def fetch_chain_window(ticker: str, max_days: int, n_strikes_per_expiry: int = 12,
-                        min_days: int = 1, moneyness_band_pct: float = 10.0,
-                        attempts: int = 6, delay: float = 5.0) -> tuple[float, pd.DataFrame]:
+                        min_days: int = 1, moneyness_band_pct: float = 10.0) -> tuple[float, pd.DataFrame]:
     """Downloads every real listed call expiration for `ticker` between
     `min_days` and `max_days` days from today (not capped to a fixed number
     of expirations, since this feature needs the full set of near-dated
-    contracts up to the test window's far edge), keeping up to
-    `n_strikes_per_expiry` liquid quotes per expiration near strikes evenly
-    spaced within +/- `moneyness_band_pct` of spot. Retries on transient
-    fetch failures the same way `pricing.fetch_option_chain` does.
+    contracts up to the test window's far edge) via Alpaca's options
+    chain-snapshot endpoint, keeping up to `n_strikes_per_expiry` quotes per
+    expiration near strikes evenly spaced within +/- `moneyness_band_pct` of
+    spot.
 
     `moneyness_band_pct` is deliberately narrower than the main app's
     +/-20% band: at the short maturities (a few days to a few weeks) this
@@ -80,56 +78,35 @@ def fetch_chain_window(ticker: str, max_days: int, n_strikes_per_expiry: int = 1
     Returns `(spot, points_df)` where `points_df` has columns `strike`,
     `maturity_days`, `maturity_years`, `iv`, `expiry`.
     """
-    import yfinance as yf
+    spot = alpaca_data.get_spot(ticker)
+    band = moneyness_band_pct / 100.0
+    strike_low, strike_high = spot * (1.0 - band), spot * (1.0 + band)
 
-    last_err: Exception | None = None
-    for attempt in range(attempts):
-        try:
-            tk = yf.Ticker(ticker)
-            hist = tk.history(period="5d")
-            if hist.empty:
-                raise ValueError(f"no price history returned for ticker={ticker!r}")
-            spot = float(hist["Close"].iloc[-1])
+    chain = alpaca_data.fetch_call_snapshots(
+        ticker, min_days=min_days, max_days=max_days,
+        strike_low=strike_low, strike_high=strike_high,
+    )
+    chain = alpaca_data.mid_prices_to_iv(chain, spot)
+    if chain.empty:
+        raise ValueError(
+            f"no invertible call quotes for {ticker!r} between {min_days} and {max_days} "
+            f"days out - widen the horizon window or the test window."
+        )
 
-            now = datetime.now(timezone.utc)
-            exps = []
-            for exp in tk.options:
-                exp_date = datetime.strptime(exp, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                days = (exp_date - now).days
-                if min_days <= days <= max_days:
-                    exps.append((exp, days))
-            if not exps:
-                raise ValueError(
-                    f"no listed expirations between {min_days} and {max_days} days out for "
-                    f"{ticker!r} - widen the horizon window or the test window."
-                )
+    target_strikes = spot * (1.0 + np.linspace(-band, band, n_strikes_per_expiry))
+    points = []
+    for days, group in chain.groupby("maturity_days"):
+        picked = sorted({(group["strike"] - k).abs().idxmin() for k in target_strikes})
+        for _, row in group.loc[picked].iterrows():
+            points.append(dict(strike=float(row["strike"]), maturity_days=int(days),
+                                maturity_years=float(row["maturity_years"]), iv=float(row["iv"]),
+                                expiry=row["expiry"]))
 
-            band = moneyness_band_pct / 100.0
-            target_strikes = spot * (1.0 + np.linspace(-band, band, n_strikes_per_expiry))
-            points = []
-            for exp, days in exps:
-                calls = tk.option_chain(exp).calls
-                calls = calls[calls["volume"].fillna(0) >= 1].copy()
-                if calls.empty:
-                    continue
-                picked = sorted({(calls["strike"] - k).abs().idxmin() for k in target_strikes})
-                for _, row in calls.loc[picked].iterrows():
-                    iv = float(row["impliedVolatility"])
-                    if iv > 0:
-                        points.append(dict(strike=float(row["strike"]), maturity_days=days,
-                                            maturity_years=days / 365.0, iv=iv, expiry=exp))
-
-            if not points:
-                raise ValueError(f"no liquid call quotes found for ticker={ticker!r} in this window")
-            df = pd.DataFrame(points).drop_duplicates(subset=["strike", "expiry"])
-            df = df.sort_values(["maturity_days", "strike"]).reset_index(drop=True)
-            return spot, df
-        except Exception as e:  # noqa: BLE001 - yfinance raises several unrelated exception types
-            last_err = e
-            if attempt < attempts - 1:
-                time.sleep(delay)
-    assert last_err is not None
-    raise last_err
+    if not points:
+        raise ValueError(f"no liquid call quotes found for ticker={ticker!r} in this window")
+    df = pd.DataFrame(points).drop_duplicates(subset=["strike", "expiry"])
+    df = df.sort_values(["maturity_days", "strike"]).reset_index(drop=True)
+    return spot, df
 
 
 def split_by_horizon(points_df: pd.DataFrame, x_days: int,
@@ -283,10 +260,14 @@ MARKOVIAN_PARAM_NAMES = ["v0", "kappa", "theta", "nu", "rho", "H"]
 
 @dataclass
 class MarkovianDirectResult:
-    """Fitted Markovian-rough-Heston parameters and the in-sample RMSE they
-    achieved."""
+    """Fitted Markovian-rough-Heston parameters, the in-sample RMSE they
+    achieved, and the RNG seed of the restart that won - `seed` must be
+    reused at prediction time (see `predict_markovian_direct`), or a fresh
+    Monte Carlo draw gets compared against theta_hat as if it were exact,
+    and simulation noise alone can blow up the reported RMSE."""
     theta_hat: np.ndarray
     train_rmse: float
+    seed: int
 
 
 def _markovian_model_iv(theta: np.ndarray, points: pd.DataFrame, spot: float,
@@ -337,8 +318,9 @@ def fit_markovian_direct(train_points: pd.DataFrame, spot: float, n_starts: int 
     rng = np.random.default_rng(seed)
     best = None
     for start in range(n_starts):
+        restart_seed = seed + start
         pricer = MarkovianHestonPricer(n_factors=n_factors, n_paths=n_paths,
-                                        steps_per_year=steps_per_year, seed=seed + start)
+                                        steps_per_year=steps_per_year, seed=restart_seed)
 
         def fun(theta: np.ndarray, pricer=pricer) -> np.ndarray:
             model_iv = _markovian_model_iv(theta, train_points, spot, pricer)
@@ -349,22 +331,31 @@ def fit_markovian_direct(train_points: pd.DataFrame, spot: float, n_starts: int 
                                 xtol=1e-8, ftol=1e-8, max_nfev=max_nfev)
         r = float(np.sqrt(np.mean(result.fun ** 2)))
         if best is None or r < best[1]:
-            best = (result.x, r, pricer)
+            best = (result.x, r, restart_seed)
 
     assert best is not None
-    theta_hat, train_rmse, _ = best
-    return MarkovianDirectResult(theta_hat=theta_hat, train_rmse=train_rmse)
+    theta_hat, train_rmse, winning_seed = best
+    return MarkovianDirectResult(theta_hat=theta_hat, train_rmse=train_rmse, seed=winning_seed)
 
 
 def predict_markovian_direct(result: MarkovianDirectResult, points: pd.DataFrame, spot: float,
                               n_factors: int = 4, n_paths: int = 3000, steps_per_year: int = 60,
-                              seed: int = 0) -> np.ndarray:
+                              seed: int | None = None) -> np.ndarray:
     """Evaluates a fitted Markovian rough-Heston model at the (strike,
     maturity) pairs in `points` by Monte Carlo, returning predicted implied
     vol for each. Builds a fresh `MarkovianHestonPricer` with the given
     simulation settings rather than reusing a fit-time pricer, so prediction
     settings (e.g. more paths for a cleaner final surface) can differ from
-    fit-time ones."""
+    fit-time ones.
+
+    `seed` defaults to `result.seed` - the restart that actually won the
+    fit - rather than an unrelated fixed value. Re-simulating with a
+    different seed would compare theta_hat against a *different* random
+    draw than the one it was fit against, adding pure Monte Carlo noise on
+    top of any genuine fit error (this is what previously inflated train/
+    test RMSE unpredictably from run to run)."""
+    if seed is None:
+        seed = result.seed
     pricer = MarkovianHestonPricer(n_factors=n_factors, n_paths=n_paths,
                                     steps_per_year=steps_per_year, seed=seed)
     return _markovian_model_iv(result.theta_hat, points, spot, pricer)
@@ -421,7 +412,7 @@ def predict_surface_at_maturities(model_key: str, fit_result, maturity_days: np.
         flat = predict_markovian_direct(
             fit_result, points, spot, n_factors=kwargs.get("n_factors", 4),
             n_paths=kwargs.get("n_paths", 3000), steps_per_year=kwargs.get("steps_per_year", 60),
-            seed=kwargs.get("seed", 0),
+            seed=kwargs.get("seed"),
         )
     return flat.reshape(len(maturity_days), len(strikes))
 
@@ -457,7 +448,7 @@ def predict_direct(model_key: str, fit_result, points: pd.DataFrame, spot: float
         return predict_markovian_direct(
             fit_result, points, spot, n_factors=kwargs.get("n_factors", 4),
             n_paths=kwargs.get("n_paths", 3000), steps_per_year=kwargs.get("steps_per_year", 60),
-            seed=kwargs.get("seed", 0),
+            seed=kwargs.get("seed"),
         )
     raise ValueError(f"unknown model_key={model_key!r}")
 
